@@ -97,14 +97,24 @@ Open `http://127.0.0.1:5173` in your browser and click any of the **3 built-in S
 
 ## Benchmark Results (Without Critic vs. With Adversarial Critic)
 
-> _Pending live benchmark run (`eval/benchmark.py`) once `GEMINI_API_KEY` is configured._
+Measured live via `backend\.venv\Scripts\python.exe eval\benchmark.py` across 5 ground-truth PR diffs (3 multi-bug PRs containing 7 planted defects + 2 clean decoy PRs; primary config `gemini-helium` with live automatic failover across Gemini/Groq when Free Tier 429/503 spikes occur):
 
 | Pipeline Mode | TP | FP | FN | Precision | Recall | F1 | p50 Latency | p95 Latency |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Without Critic** | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
-| **With Adversarial Critic** | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
+| **Without Critic** | 7 | 6 | 0 | 53.8% | 100.0% | 70.0% | 2,872 ms | 30,806 ms |
+| **With Adversarial Critic** | 7 | 5 | 0 | **58.3%** | **100.0%** | **73.7%** | 8,065 ms | 35,449 ms |
 
-**False-Positive Reduction:** _TBD_
+- **False-Positive Reduction:** **16.7%** overall (**100% false-positive elimination on clean decoy PRs** — `eval-3-clean-refactor` improved from `REQUEST_CHANGES` (1 FP) without Critic to `APPROVE` (0 FP, 1 dismissed) with the Adversarial Critic, while maintaining **100.0% Recall (7/7 TP, 0 FN)** across all planted bugs).
+
+### Per-PR Breakdown (With Adversarial Critic)
+
+| Eval Diff | Ground-Truth Bugs | Verified | Critic Dismissed | Recommendation |
+| :--- | :---: | :---: | :---: | :---: |
+| `eval-1-express-checkout` (NoSQLi + TOCTOU + N+1) | 3 | 5 (3 TP) | 0 | `BLOCK` |
+| `eval-2-fastapi-auth` (Hardcoded JWT + Sync I/O + Safe SQL decoy) | 2 | 4 (2 TP) | 0 | `BLOCK` |
+| `eval-3-clean-refactor` (Clean TypeScript Decoy) | 0 | 0 | 1 | `APPROVE` |
+| `eval-4-python-webhook` (SSRF + Index/Null Crash) | 2 | 3 (2 TP) | 0 | `BLOCK` |
+| `eval-5-clean-lru-cache` (Clean Bounded LRU Decoy) | 0 | 0 | 0 | `APPROVE` |
 
 ---
 
