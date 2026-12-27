@@ -1,12 +1,14 @@
-"""LangGraph StateGraph implementing Parallel Fan-Out / Fan-In + Adversarial Critic."""
+"""v2 LangGraph StateGraph: Context Enrichment + Parallel (Static AST + 3 LLM Specialists) + Cross-Model Adversarial Critic + MongoDB Memory."""
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import hashlib
 import operator
 import re
 import time
 from typing import Annotated, Any, TypedDict
+import uuid
 
 from langgraph.config import get_stream_writer
 from langgraph.graph import END, START, StateGraph
@@ -15,13 +17,13 @@ from config import get_settings
 from diff_parser import (
     DiffParseError,
     build_valid_lines_map,
-    fetch_github_pr_diff,
     format_diff_for_llm,
     normalize_diff_path,
-    parse_github_pr_url,
     parse_unified_diff,
 )
+from github_client import fetch_full_file_contexts, fetch_github_pr_bundle
 from llm import invoke_structured
+from memory_store import memory_store
 from prompts import (
     ADVERSARIAL_CRITIC_SYSTEM_PROMPT,
     LOGIC_BUG_SYSTEM_PROMPT,
@@ -38,17 +40,33 @@ from schemas import (
     EvaluatedFinding,
     Finding,
     FunnelStats,
+    MemoryHit,
     MergeRecommendation,
     ParsedFileDiff,
+    RejectionCategory,
+    ReviewMode,
     ReviewReport,
     Severity,
+    TokenUsage,
 )
+from static_analyzer import analyze_files_statically
 
 
 def _merge_dicts(left: dict[str, Any], right: dict[str, Any]) -> dict[str, Any]:
     merged = dict(left)
     merged.update(right)
     return merged
+
+
+def _merge_token_usage(left: dict[str, float], right: dict[str, float]) -> dict[str, float]:
+    return {
+        "input_tokens": int(left.get("input_tokens", 0)) + int(right.get("input_tokens", 0)),
+        "output_tokens": int(left.get("output_tokens", 0)) + int(right.get("output_tokens", 0)),
+        "estimated_cost_usd": round(
+            float(left.get("estimated_cost_usd", 0.0)) + float(right.get("estimated_cost_usd", 0.0)),
+            6,
+        ),
+    }
 
 
 class ReviewState(TypedDict, total=False):
@@ -58,20 +76,32 @@ class ReviewState(TypedDict, total=False):
     sample_id: str | None
     pr_title: str
     pr_source: str
+    repo_key: str
+    pr_html_url: str | None
     pr_number: int | None
     branch_name: str
     base_branch: str
     commit_sha: str
+    full_commit_sha: str
+    review_mode: ReviewMode
     enable_critic: bool
+    enable_static: bool
+    enable_memory: bool
+    enable_full_context: bool
+    persist_report: bool
 
-    # Parsed diff
+    # Parsed diff & v2 context enrichment
     files: list[ParsedFileDiff]
     skipped_files: list[str]
     truncated: bool
     formatted_diff_prompt: str
     valid_lines_by_file: dict[str, list[int]]
+    full_file_snippets: dict[str, str]
+    raw_full_file_contents: dict[str, str]
+    memory_hits_used: list[MemoryHit]
+    dismissed_memory_total: int
 
-    # Parallel fan-out reducer
+    # Parallel fan-out reducer (Static AST + 3 LLM Specialists)
     raw_findings: Annotated[list[Finding], operator.add]
 
     # Fan-in & Critic outputs
@@ -79,9 +109,10 @@ class ReviewState(TypedDict, total=False):
     verified_findings: list[EvaluatedFinding]
     rejected_findings: list[EvaluatedFinding]
 
-    # Observability & graceful fault aggregation across parallel nodes
+    # Observability, token/cost telemetry & graceful fault aggregation
     node_latencies_ms: Annotated[dict[str, int], _merge_dicts]
     models_used: Annotated[dict[str, str], _merge_dicts]
+    token_usage_acc: Annotated[dict[str, float], _merge_token_usage]
     errors: Annotated[list[str], operator.add]
 
     # Final synthesized report
@@ -106,6 +137,7 @@ AGENT_ID_PREFIX: dict[AgentName, str] = {
     "security_agent": "sec",
     "logic_bug_agent": "log",
     "performance_agent": "perf",
+    "static_analyzer": "ast",
 }
 
 _TOKEN_RE = re.compile(r"[a-z0-9_]{3,}")
@@ -118,7 +150,6 @@ def _emit(event: str, payload: dict[str, Any]) -> None:
         if writer is not None:
             writer({"event": event, "data": payload})
     except Exception:
-        # Outside of astream(stream_mode=["custom", ...]) (e.g., direct unit tests / ainvoke)
         pass
 
 
@@ -136,10 +167,14 @@ async def parse_diff_node(state: ReviewState) -> dict[str, Any]:
     raw_diff = state.get("raw_diff")
     pr_title = state.get("pr_title") or ""
     pr_source = "raw_diff"
+    repo_key = state.get("repo_key") or "local/custom"
+    pr_html_url: str | None = None
     pr_number: int | None = None
     branch_name = "feat/custom-diff"
     base_branch = "main"
     commit_sha = "HEAD"
+    full_commit_sha = ""
+    review_mode: ReviewMode = state.get("review_mode") or settings.review_mode
 
     if sample_id:
         sample = get_sample_pr_by_id(sample_id)
@@ -148,18 +183,23 @@ async def parse_diff_node(state: ReviewState) -> dict[str, Any]:
         raw_diff = sample.raw_diff
         pr_title = pr_title or sample.title
         pr_source = f"sample:{sample.id}"
+        repo_key = f"sentinel-samples/{sample.id}"
         pr_number = sample.pr_number
         branch_name = sample.branch_name
         base_branch = sample.base_branch
         commit_sha = sample.commit_sha
     elif pr_url:
-        _, _, parsed_number = parse_github_pr_url(pr_url)
-        raw_diff, fetched_title = await fetch_github_pr_diff(pr_url, github_token=settings.github_token)
-        pr_title = pr_title or fetched_title
-        pr_source = pr_url.strip()
-        pr_number = parsed_number
-        branch_name = f"pr/{parsed_number}"
-        commit_sha = hashlib.sha256(raw_diff.encode("utf-8")).hexdigest()[:7]
+        bundle = await fetch_github_pr_bundle(pr_url, github_token=settings.github_token)
+        raw_diff = bundle.raw_diff
+        pr_title = pr_title or bundle.pr_title
+        pr_source = bundle.pr_html_url
+        repo_key = bundle.repo_key
+        pr_html_url = bundle.pr_html_url
+        pr_number = bundle.pr_number
+        branch_name = bundle.branch_name
+        base_branch = bundle.base_branch
+        commit_sha = bundle.commit_sha
+        full_commit_sha = bundle.full_commit_sha
     elif raw_diff:
         pr_title = pr_title or "Custom Unified Diff Review"
         pr_source = "raw_diff"
@@ -180,10 +220,13 @@ async def parse_diff_node(state: ReviewState) -> dict[str, Any]:
         {
             "pr_title": pr_title,
             "pr_source": pr_source,
+            "repo_key": repo_key,
+            "pr_html_url": pr_html_url,
             "pr_number": pr_number,
             "branch_name": branch_name,
             "base_branch": base_branch,
             "commit_sha": commit_sha,
+            "review_mode": review_mode,
             "total_additions": total_additions,
             "total_deletions": total_deletions,
             "files": [f.model_dump() for f in files],
@@ -204,16 +247,116 @@ async def parse_diff_node(state: ReviewState) -> dict[str, Any]:
     return {
         "pr_title": pr_title,
         "pr_source": pr_source,
+        "repo_key": repo_key,
+        "pr_html_url": pr_html_url,
         "pr_number": pr_number,
         "branch_name": branch_name,
         "base_branch": base_branch,
         "commit_sha": commit_sha,
+        "full_commit_sha": full_commit_sha,
+        "review_mode": review_mode,
         "files": files,
         "skipped_files": skipped_files,
         "truncated": truncated,
         "formatted_diff_prompt": formatted_diff_prompt,
         "valid_lines_by_file": valid_lines_by_file,
         "node_latencies_ms": {"parse_diff": latency_ms},
+    }
+
+
+async def context_enrichment_node(state: ReviewState) -> dict[str, Any]:
+    """Fetch GitHub full-file surrounding context & inspect MongoDB vector memory availability."""
+    start = _now_ms()
+    _emit("node_started", {"node": "context_enrichment", "timestamp_ms": int(time.time() * 1000)})
+    settings = get_settings()
+
+    files = state.get("files") or []
+    repo_key = state.get("repo_key") or "local/custom"
+    full_sha = state.get("full_commit_sha") or ""
+    enable_full_context = state.get("enable_full_context", True)
+    enable_memory = state.get("enable_memory", True)
+
+    snippets: dict[str, str] = dict(state.get("full_file_snippets") or {})
+    raw_contents: dict[str, str] = dict(state.get("raw_full_file_contents") or {})
+
+    if enable_full_context and full_sha and files and not snippets:
+        try:
+            fetched_snippets, fetched_raw = await fetch_full_file_contexts(
+                repo_key=repo_key,
+                ref_sha=full_sha,
+                files=files,
+                github_token=settings.github_token,
+            )
+            snippets.update(fetched_snippets)
+            raw_contents.update(fetched_raw)
+        except Exception:
+            pass
+
+    dismissed_total = 0
+    if enable_memory:
+        try:
+            dismissed_total = await memory_store.count_dismissed_patterns(settings=settings)
+        except Exception:
+            dismissed_total = 0
+
+    latency_ms = max(1, _now_ms() - start)
+    _emit(
+        "node_completed",
+        {
+            "node": "context_enrichment",
+            "latency_ms": latency_ms,
+            "full_context_files": list(snippets.keys()),
+            "memory_patterns_indexed": dismissed_total,
+        },
+    )
+
+    return {
+        "full_file_snippets": snippets,
+        "raw_full_file_contents": raw_contents,
+        "dismissed_memory_total": dismissed_total,
+        "node_latencies_ms": {"context_enrichment": latency_ms},
+    }
+
+
+async def static_analyzer_node(state: ReviewState) -> dict[str, Any]:
+    """Deterministic Python AST + JS/TS rule pre-pass running in parallel at zero LLM cost."""
+    start = _now_ms()
+    _emit("node_started", {"node": "static_analyzer", "timestamp_ms": int(time.time() * 1000)})
+
+    if not state.get("enable_static", True):
+        latency_ms = max(1, _now_ms() - start)
+        _emit(
+            "node_completed",
+            {
+                "node": "static_analyzer",
+                "latency_ms": latency_ms,
+                "findings_count": 0,
+                "model_used": "disabled",
+            },
+        )
+        return {
+            "raw_findings": [],
+            "node_latencies_ms": {"static_analyzer": latency_ms},
+        }
+
+    files = state.get("files") or []
+    raw_contents = state.get("raw_full_file_contents") or {}
+    findings = analyze_files_statically(files, full_file_contents=raw_contents)
+    latency_ms = max(1, _now_ms() - start)
+
+    _emit(
+        "node_completed",
+        {
+            "node": "static_analyzer",
+            "latency_ms": latency_ms,
+            "findings_count": len(findings),
+            "model_used": "ast-rules:deterministic",
+        },
+    )
+    return {
+        "raw_findings": findings,
+        "node_latencies_ms": {"static_analyzer": latency_ms},
+        "models_used": {"static_analyzer": "ast-rules:deterministic"},
     }
 
 
@@ -239,30 +382,36 @@ async def _run_specialist_agent(
 
     pr_title = state.get("pr_title") or "Pull Request"
     formatted_diff = state.get("formatted_diff_prompt") or ""
-    user_prompt = build_specialist_user_prompt(pr_title, formatted_diff)
+    full_snippets = state.get("full_file_snippets") or {}
+    review_mode = state.get("review_mode")
+    user_prompt = build_specialist_user_prompt(pr_title, formatted_diff, full_file_snippets=full_snippets)
 
     try:
-        output, model_label = await invoke_structured(
+        call_result = await invoke_structured(
             schema=AgentFindingsOutput,
             system_prompt=system_prompt,
             user_prompt=user_prompt,
+            role="specialist",
+            review_mode=review_mode,
         )
         prefix = AGENT_ID_PREFIX[agent_name]
         findings = [
             Finding(
                 id=f"{prefix}-{idx}",
                 agent=agent_name,
+                source="llm",
                 file=normalize_diff_path(item.file),
                 line_start=item.line_start,
                 line_end=max(item.line_start, item.line_end),
                 severity=item.severity,
                 title=item.title.strip(),
                 explanation=item.explanation.strip(),
+                evidence_trace=item.evidence_trace.strip(),
                 suggested_fix=item.suggested_fix.strip(),
                 before_code=item.before_code.strip(),
                 after_code=item.after_code.strip(),
             )
-            for idx, item in enumerate(output.findings, start=1)
+            for idx, item in enumerate(call_result.parsed.findings, start=1)
         ]
         latency_ms = max(1, _now_ms() - start)
         _emit(
@@ -271,13 +420,20 @@ async def _run_specialist_agent(
                 "node": agent_name,
                 "latency_ms": latency_ms,
                 "findings_count": len(findings),
-                "model_used": model_label,
+                "model_used": call_result.model_label,
+                "input_tokens": call_result.input_tokens,
+                "output_tokens": call_result.output_tokens,
             },
         )
         return {
             "raw_findings": findings,
             "node_latencies_ms": {agent_name: latency_ms},
-            "models_used": {agent_name: model_label},
+            "models_used": {agent_name: call_result.model_label},
+            "token_usage_acc": {
+                "input_tokens": call_result.input_tokens,
+                "output_tokens": call_result.output_tokens,
+                "estimated_cost_usd": call_result.estimated_cost_usd,
+            },
         }
     except Exception as exc:
         latency_ms = max(1, _now_ms() - start)
@@ -334,7 +490,9 @@ def _is_duplicate_finding(a: Finding, b: Finding) -> bool:
         return False
     if a.agent == b.agent:
         return True
-    return _jaccard_similarity(a, b) >= 0.30
+    # Merge overlapping AST static finding + LLM finding if they describe the same bug
+    threshold = 0.20 if (a.source == "static" or b.source == "static") else 0.30
+    return _jaccard_similarity(a, b) >= threshold
 
 
 async def deduplicate_findings_node(state: ReviewState) -> dict[str, Any]:
@@ -342,10 +500,16 @@ async def deduplicate_findings_node(state: ReviewState) -> dict[str, Any]:
     _emit("node_started", {"node": "deduplicate_findings", "timestamp_ms": int(time.time() * 1000)})
 
     raw_findings = list(state.get("raw_findings") or [])
-    # Prioritize higher severity and richer explanation when picking canonical finding
+    # Prioritize higher severity, deterministic AST evidence, and richer explanation
     ordered = sorted(
         raw_findings,
-        key=lambda f: (-SEVERITY_RANK[f.severity], -len(f.explanation), f.file, f.line_start),
+        key=lambda f: (
+            -SEVERITY_RANK[f.severity],
+            0 if f.source == "static" else 1,
+            -len(f.explanation),
+            f.file,
+            f.line_start,
+        ),
     )
 
     deduped: list[Finding] = []
@@ -381,7 +545,6 @@ def _line_exists_in_diff(
     norm_file = normalize_diff_path(finding.file)
     valid_lines = valid_lines_by_file.get(norm_file)
     if not valid_lines:
-        # Also try suffix match in case model omitted a leading subdir
         for path, lines in valid_lines_by_file.items():
             if path.endswith(f"/{norm_file}") or norm_file.endswith(f"/{path}"):
                 valid_lines = lines
@@ -400,8 +563,13 @@ async def adversarial_critic_node(state: ReviewState) -> dict[str, Any]:
     settings = get_settings()
     threshold = settings.critic_confidence_threshold
     candidates = list(state.get("deduplicated_findings") or [])
-    raw_count = len(state.get("raw_findings") or [])
+    raw_findings = list(state.get("raw_findings") or [])
+    raw_count = len(raw_findings)
+    static_count = sum(1 for f in raw_findings if f.source == "static")
     enable_critic = state.get("enable_critic", True)
+    enable_memory = state.get("enable_memory", True)
+    repo_key = state.get("repo_key") or "local/custom"
+    review_mode = state.get("review_mode")
 
     if not candidates:
         latency_ms = max(1, _now_ms() - start)
@@ -412,6 +580,7 @@ async def adversarial_critic_node(state: ReviewState) -> dict[str, Any]:
                 "latency_ms": latency_ms,
                 "funnel": {
                     "raw_findings_count": raw_count,
+                    "static_findings_count": static_count,
                     "deduplicated_count": 0,
                     "rejected_count": 0,
                     "verified_count": 0,
@@ -421,6 +590,7 @@ async def adversarial_critic_node(state: ReviewState) -> dict[str, Any]:
         return {
             "verified_findings": [],
             "rejected_findings": [],
+            "memory_hits_used": [],
             "node_latencies_ms": {"adversarial_critic": latency_ms},
         }
 
@@ -430,6 +600,7 @@ async def adversarial_critic_node(state: ReviewState) -> dict[str, Any]:
                 **f.model_dump(),
                 verdict="APPROVE",
                 confidence=100,
+                rejection_category="VERIFIED",
                 critic_reasoning="Adversarial Critic bypassed (baseline evaluation mode).",
             )
             for f in candidates
@@ -442,6 +613,7 @@ async def adversarial_critic_node(state: ReviewState) -> dict[str, Any]:
                 "latency_ms": latency_ms,
                 "funnel": {
                     "raw_findings_count": raw_count,
+                    "static_findings_count": static_count,
                     "deduplicated_count": len(candidates),
                     "rejected_count": 0,
                     "verified_count": len(verified),
@@ -451,8 +623,23 @@ async def adversarial_critic_node(state: ReviewState) -> dict[str, Any]:
         return {
             "verified_findings": verified,
             "rejected_findings": [],
+            "memory_hits_used": [],
             "node_latencies_ms": {"adversarial_critic": latency_ms},
         }
+
+    # Query MongoDB AI vector memory for similar past team dismissals
+    memory_hits: list[MemoryHit] = []
+    if enable_memory and state.get("dismissed_memory_total", 0) > 0:
+        try:
+            memory_hits = await memory_store.find_similar_dismissals(
+                repo_key=repo_key,
+                candidates=candidates,
+                top_k=3,
+                min_similarity=0.72,
+                settings=settings,
+            )
+        except Exception:
+            memory_hits = []
 
     valid_lines_by_file = state.get("valid_lines_by_file") or {}
     line_check_map = {
@@ -464,15 +651,25 @@ async def adversarial_critic_node(state: ReviewState) -> dict[str, Any]:
 
     pr_title = state.get("pr_title") or "Pull Request"
     formatted_diff = state.get("formatted_diff_prompt") or ""
-    user_prompt = build_critic_user_prompt(pr_title, formatted_diff, candidates, line_check_map)
+    full_snippets = state.get("full_file_snippets") or {}
+    user_prompt = build_critic_user_prompt(
+        pr_title=pr_title,
+        formatted_diff=formatted_diff,
+        candidates=candidates,
+        line_check_map=line_check_map,
+        full_file_snippets=full_snippets,
+        memory_hits=memory_hits,
+    )
 
     try:
-        critic_output, model_label = await invoke_structured(
+        call_result = await invoke_structured(
             schema=CriticBatchOutput,
             system_prompt=ADVERSARIAL_CRITIC_SYSTEM_PROMPT,
             user_prompt=user_prompt,
+            role="critic",
+            review_mode=review_mode,
         )
-        decisions_by_id = {d.finding_id: d for d in critic_output.decisions}
+        decisions_by_id = {d.finding_id: d for d in call_result.parsed.decisions}
 
         verified: list[EvaluatedFinding] = []
         rejected: list[EvaluatedFinding] = []
@@ -492,6 +689,7 @@ async def adversarial_critic_node(state: ReviewState) -> dict[str, Any]:
                         **finding.model_dump(),
                         verdict="REJECT",
                         confidence=min(decision.confidence, 20) if decision else 15,
+                        rejection_category="HALLUCINATED_LINE",
                         critic_reasoning=reason,
                     )
                 )
@@ -503,6 +701,7 @@ async def adversarial_critic_node(state: ReviewState) -> dict[str, Any]:
                         **finding.model_dump(),
                         verdict="REJECT",
                         confidence=50,
+                        rejection_category="LOW_CONFIDENCE",
                         critic_reasoning="Critic omitted a verdict for this candidate; dropped defensively under strict verification threshold.",
                     )
                 )
@@ -514,12 +713,19 @@ async def adversarial_critic_node(state: ReviewState) -> dict[str, Any]:
                         **finding.model_dump(),
                         verdict="APPROVE",
                         confidence=decision.confidence,
+                        rejection_category="VERIFIED",
                         critic_reasoning=decision.critic_reasoning.strip(),
                     )
                 )
             else:
                 reason = decision.critic_reasoning.strip()
+                cat: RejectionCategory = (
+                    decision.rejection_category
+                    if decision.rejection_category != "VERIFIED"
+                    else "LOW_CONFIDENCE"
+                )
                 if decision.verdict == "APPROVE" and decision.confidence < threshold:
+                    cat = "LOW_CONFIDENCE"
                     reason = (
                         f"Dropped by confidence gate ({decision.confidence}% < {threshold}% threshold). "
                         f"{reason}"
@@ -529,6 +735,7 @@ async def adversarial_critic_node(state: ReviewState) -> dict[str, Any]:
                         **finding.model_dump(),
                         verdict="REJECT",
                         confidence=decision.confidence,
+                        rejection_category=cat,
                         critic_reasoning=reason,
                     )
                 )
@@ -536,6 +743,7 @@ async def adversarial_critic_node(state: ReviewState) -> dict[str, Any]:
         latency_ms = max(1, _now_ms() - start)
         funnel_payload = {
             "raw_findings_count": raw_count,
+            "static_findings_count": static_count,
             "deduplicated_count": len(candidates),
             "rejected_count": len(rejected),
             "verified_count": len(verified),
@@ -545,15 +753,22 @@ async def adversarial_critic_node(state: ReviewState) -> dict[str, Any]:
             {
                 "node": "adversarial_critic",
                 "latency_ms": latency_ms,
-                "model_used": model_label,
+                "model_used": call_result.model_label,
+                "memory_hits_count": len(memory_hits),
                 "funnel": funnel_payload,
             },
         )
         return {
             "verified_findings": verified,
             "rejected_findings": rejected,
+            "memory_hits_used": memory_hits,
             "node_latencies_ms": {"adversarial_critic": latency_ms},
-            "models_used": {"adversarial_critic": model_label},
+            "models_used": {"adversarial_critic": call_result.model_label},
+            "token_usage_acc": {
+                "input_tokens": call_result.input_tokens,
+                "output_tokens": call_result.output_tokens,
+                "estimated_cost_usd": call_result.estimated_cost_usd,
+            },
         }
     except Exception as exc:
         latency_ms = max(1, _now_ms() - start)
@@ -563,6 +778,7 @@ async def adversarial_critic_node(state: ReviewState) -> dict[str, Any]:
                 **f.model_dump(),
                 verdict="APPROVE",
                 confidence=threshold,
+                rejection_category="VERIFIED",
                 critic_reasoning="Critic unavailable due to LLM error; preserved with degraded warning.",
             )
             for f in candidates
@@ -573,6 +789,7 @@ async def adversarial_critic_node(state: ReviewState) -> dict[str, Any]:
                 **f.model_dump(),
                 verdict="REJECT",
                 confidence=15,
+                rejection_category="HALLUCINATED_LINE",
                 critic_reasoning="Cited file/line does not exist in parsed diff hunks.",
             )
             for f in candidates
@@ -586,6 +803,7 @@ async def adversarial_critic_node(state: ReviewState) -> dict[str, Any]:
                 "error": error_msg,
                 "funnel": {
                     "raw_findings_count": raw_count,
+                    "static_findings_count": static_count,
                     "deduplicated_count": len(candidates),
                     "rejected_count": len(fallback_rejected),
                     "verified_count": len(fallback_verified),
@@ -595,6 +813,7 @@ async def adversarial_critic_node(state: ReviewState) -> dict[str, Any]:
         return {
             "verified_findings": fallback_verified,
             "rejected_findings": fallback_rejected,
+            "memory_hits_used": memory_hits,
             "node_latencies_ms": {"adversarial_critic": latency_ms},
             "errors": [error_msg],
         }
@@ -648,10 +867,23 @@ async def synthesize_report_node(state: ReviewState) -> dict[str, Any]:
     latencies = dict(state.get("node_latencies_ms") or {})
     models_used = dict(state.get("models_used") or {})
     errors = list(state.get("errors") or [])
+    token_acc = dict(state.get("token_usage_acc") or {})
+    full_snippets = dict(state.get("full_file_snippets") or {})
+    memory_hits = list(state.get("memory_hits_used") or [])
+
+    in_tok = int(token_acc.get("input_tokens", 0))
+    out_tok = int(token_acc.get("output_tokens", 0))
+    token_usage = TokenUsage(
+        input_tokens=in_tok,
+        output_tokens=out_tok,
+        total_tokens=in_tok + out_tok,
+        estimated_cost_usd=round(float(token_acc.get("estimated_cost_usd", 0.0)), 6),
+    )
 
     risk_score, recommendation = compute_risk_and_recommendation(verified)
     funnel = FunnelStats(
         raw_findings_count=len(raw_findings),
+        static_findings_count=sum(1 for f in raw_findings if f.source == "static"),
         deduplicated_count=len(deduped),
         rejected_count=len(rejected),
         verified_count=len(verified),
@@ -664,7 +896,7 @@ async def synthesize_report_node(state: ReviewState) -> dict[str, Any]:
         parts = [f"{sev_counts[s]} {s}" for s in ("CRITICAL", "HIGH", "MEDIUM", "LOW") if s in sev_counts]
         summary = (
             f"Verified {len(verified)} issue(s) ({', '.join(parts)}) across {len(files)} file(s). "
-            f"Adversarial Critic filtered {len(rejected)} false positive(s) from {len(deduped)} candidate(s)."
+            f"Adversarial Critic dismissed {len(rejected)} false positive(s) from {len(deduped)} candidate(s)."
         )
     else:
         if rejected:
@@ -678,29 +910,38 @@ async def synthesize_report_node(state: ReviewState) -> dict[str, Any]:
     latency_ms = max(1, _now_ms() - start)
     latencies["synthesize_report"] = latency_ms
 
-    # Wall-clock estimate: parse + max(parallel specialists) + dedup + critic + synthesize
     parallel_max = max(
+        latencies.get("static_analyzer", 0),
         latencies.get("security_agent", 0),
         latencies.get("logic_bug_agent", 0),
         latencies.get("performance_agent", 0),
     )
     total_latency_ms = (
         latencies.get("parse_diff", 0)
+        + latencies.get("context_enrichment", 0)
         + parallel_max
         + latencies.get("deduplicate_findings", 0)
         + latencies.get("adversarial_critic", 0)
         + latency_ms
     )
 
+    review_id = f"rev-{uuid.uuid4().hex[:10]}"
+    created_at = datetime.now(timezone.utc).isoformat()
+
     report = ReviewReport(
+        review_id=review_id,
+        created_at=created_at,
         pr_title=state.get("pr_title") or "Pull Request Review",
         pr_source=state.get("pr_source") or "raw_diff",
+        repo_key=state.get("repo_key") or "local/custom",
+        pr_html_url=state.get("pr_html_url"),
         pr_number=state.get("pr_number"),
         branch_name=state.get("branch_name") or "feat/pr-review",
         base_branch=state.get("base_branch") or "main",
         commit_sha=state.get("commit_sha") or "HEAD",
         total_additions=sum(f.additions for f in files),
         total_deletions=sum(f.deletions for f in files),
+        review_mode=state.get("review_mode") or "cross_model",
         risk_score=risk_score,
         merge_recommendation=recommendation,
         summary=summary,
@@ -710,11 +951,22 @@ async def synthesize_report_node(state: ReviewState) -> dict[str, Any]:
         files=files,
         skipped_files=skipped_files,
         truncated=truncated,
+        full_file_context_files=list(full_snippets.keys()),
+        memory_hits_used=memory_hits,
+        token_usage=token_usage,
+        persisted_to="none",
         node_latencies_ms=latencies,
         models_used=models_used,
         errors=errors,
         total_latency_ms=total_latency_ms,
     )
+
+    if state.get("persist_report", True):
+        try:
+            persisted_to = await memory_store.save_review(report)
+            report.persisted_to = persisted_to
+        except Exception:
+            report.persisted_to = "none"
 
     _emit(
         "node_completed",
@@ -723,6 +975,8 @@ async def synthesize_report_node(state: ReviewState) -> dict[str, Any]:
             "latency_ms": latency_ms,
             "risk_score": risk_score,
             "merge_recommendation": recommendation,
+            "persisted_to": report.persisted_to,
+            "token_usage": token_usage.model_dump(),
         },
     )
     _emit("final_report", report.model_dump())
@@ -734,10 +988,12 @@ async def synthesize_report_node(state: ReviewState) -> dict[str, Any]:
 
 
 def build_review_graph():
-    """Construct and compile the parallel Fan-Out / Fan-In + Adversarial Critic StateGraph."""
+    """Construct and compile the v2 9-node Parallel Fan-Out / Fan-In + Cross-Model Adversarial Critic StateGraph."""
     builder = StateGraph(ReviewState)
 
     builder.add_node("parse_diff", parse_diff_node)
+    builder.add_node("context_enrichment", context_enrichment_node)
+    builder.add_node("static_analyzer", static_analyzer_node)
     builder.add_node("security_agent", security_agent_node)
     builder.add_node("logic_bug_agent", logic_bug_agent_node)
     builder.add_node("performance_agent", performance_agent_node)
@@ -746,13 +1002,17 @@ def build_review_graph():
     builder.add_node("synthesize_report", synthesize_report_node)
 
     builder.add_edge(START, "parse_diff")
-    # Parallel fan-out
-    builder.add_edge("parse_diff", "security_agent")
-    builder.add_edge("parse_diff", "logic_bug_agent")
-    builder.add_edge("parse_diff", "performance_agent")
+    builder.add_edge("parse_diff", "context_enrichment")
+
+    # Parallel fan-out: deterministic AST static analyzer + 3 LLM specialists
+    builder.add_edge("context_enrichment", "static_analyzer")
+    builder.add_edge("context_enrichment", "security_agent")
+    builder.add_edge("context_enrichment", "logic_bug_agent")
+    builder.add_edge("context_enrichment", "performance_agent")
+
     # Fan-in join barrier
     builder.add_edge(
-        ["security_agent", "logic_bug_agent", "performance_agent"],
+        ["static_analyzer", "security_agent", "logic_bug_agent", "performance_agent"],
         "deduplicate_findings",
     )
     builder.add_edge("deduplicate_findings", "adversarial_critic")

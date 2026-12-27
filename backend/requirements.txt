@@ -8,4 +8,5 @@ langgraph>=0.4.0
 langchain-core>=0.3.40
 langchain-google-genai>=2.1.0
 langchain-groq>=0.3.0
+pymongo>=4.10.0
 pytest>=8.3.0

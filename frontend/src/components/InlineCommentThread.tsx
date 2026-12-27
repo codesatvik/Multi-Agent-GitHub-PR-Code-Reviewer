@@ -6,13 +6,23 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
+  Cpu,
   Gauge,
   ShieldAlert,
+  ThumbsDown,
+  ThumbsUp,
 } from "lucide-react";
-import type { AgentName, EvaluatedFinding, Severity } from "../types/review";
+import { submitFeedback } from "../api/reviewClient";
+import type {
+  AgentName,
+  EvaluatedFinding,
+  FeedbackResponse,
+  Severity,
+} from "../types/review";
 
 interface InlineCommentThreadProps {
   finding: EvaluatedFinding;
+  reviewId: string | null;
 }
 
 const AGENT_META: Record<
@@ -34,6 +44,11 @@ const AGENT_META: Record<
     label: "performance",
     Icon: Gauge,
   },
+  static_analyzer: {
+    handle: "static-ast",
+    label: "ast-rule",
+    Icon: Cpu,
+  },
 };
 
 const SEVERITY_BADGE: Record<Severity, string> = {
@@ -43,9 +58,22 @@ const SEVERITY_BADGE: Record<Severity, string> = {
   LOW: "border-[#30363D] bg-[#21262D] text-[#C9D1D9]",
 };
 
-export function InlineCommentThread({ finding }: InlineCommentThreadProps) {
+export function InlineCommentThread({
+  finding,
+  reviewId,
+}: InlineCommentThreadProps) {
   const [showSuggestion, setShowSuggestion] = useState<boolean>(true);
   const [copied, setCopied] = useState<boolean>(false);
+
+  // Team feedback -> MongoDB AI vector memory state
+  const [showDismissForm, setShowDismissForm] = useState<boolean>(false);
+  const [dismissReason, setDismissReason] = useState<string>("");
+  const [submittingFb, setSubmittingFb] = useState<boolean>(false);
+  const [feedbackState, setFeedbackState] = useState<{
+    action: "helpful" | "dismissed";
+    result: FeedbackResponse;
+  } | null>(null);
+  const [feedbackErr, setFeedbackErr] = useState<string | null>(null);
 
   const meta = AGENT_META[finding.agent];
   const AgentIcon = meta.Icon;
@@ -63,7 +91,28 @@ export function InlineCommentThread({ finding }: InlineCommentThreadProps) {
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1800);
     } catch {
-      // Clipboard API unavailable in restricted context
+      // Clipboard unavailable
+    }
+  };
+
+  const handleFeedback = async (action: "helpful" | "dismissed", reason = "") => {
+    if (!reviewId || submittingFb) return;
+    setSubmittingFb(true);
+    setFeedbackErr(null);
+    try {
+      const result = await submitFeedback(reviewId, {
+        finding_id: finding.id,
+        action,
+        reason,
+      });
+      setFeedbackState({ action, result });
+      setShowDismissForm(false);
+    } catch (err: unknown) {
+      setFeedbackErr(
+        err instanceof Error ? err.message : "Failed to save feedback"
+      );
+    } finally {
+      setSubmittingFb(false);
     }
   };
 
@@ -85,7 +134,7 @@ export function InlineCommentThread({ finding }: InlineCommentThreadProps) {
             {meta.handle}
           </span>
           <span className="rounded-full border border-[#30363D] bg-[#0D1117] px-1.5 py-0.2 font-mono text-[10px] text-[#8B949E]">
-            {meta.label}
+            {finding.source === "static" ? "AST / Static" : meta.label}
           </span>
           <span
             className={`rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${SEVERITY_BADGE[finding.severity]}`}
@@ -111,6 +160,13 @@ export function InlineCommentThread({ finding }: InlineCommentThreadProps) {
             {finding.explanation}
           </p>
         </div>
+
+        {finding.evidence_trace && (
+          <div className="rounded border border-[#30363D] bg-[#0D1117] px-3 py-1.5 font-mono text-[11px] text-[#C9D1D9]">
+            <span className="text-[#8B949E]">trace: </span>
+            {finding.evidence_trace}
+          </div>
+        )}
 
         <div className="rounded-r border-l-2 border-[#238636] bg-[#0D1117]/70 px-3 py-2 text-xs">
           <span className="font-mono text-[11px] font-medium text-[#3FB950]">
@@ -197,6 +253,81 @@ export function InlineCommentThread({ finding }: InlineCommentThreadProps) {
             </div>
           )}
         </div>
+
+        {/* Team Feedback Loop -> MongoDB Atlas AI Vector Memory */}
+        {reviewId && (
+          <div className="border-t border-[#21262D] pt-2.5">
+            {feedbackState ? (
+              <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px]">
+                <span
+                  className={
+                    feedbackState.action === "helpful"
+                      ? "text-[#3FB950]"
+                      : "text-[#E3B341]"
+                  }
+                >
+                  {feedbackState.action === "helpful"
+                    ? `Marked helpful · stored in ${feedbackState.result.stored_in}`
+                    : `Dismissed & embedded (${feedbackState.result.embedded_with ?? "vector"}) in ${feedbackState.result.stored_in} — Critic will suppress similar alerts`}
+                </span>
+              </div>
+            ) : (
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-mono text-[10.5px] text-[#6E7681]">
+                    Train Critic memory:
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={submittingFb}
+                      onClick={() => void handleFeedback("helpful")}
+                      className="inline-flex items-center gap-1 rounded border border-[#30363D] bg-[#0D1117] px-2 py-1 font-mono text-[11px] text-[#C9D1D9] hover:border-[#2EA043]/60 hover:text-[#3FB950] disabled:opacity-50"
+                    >
+                      <ThumbsUp className="h-3 w-3" />
+                      Helpful
+                    </button>
+                    <button
+                      type="button"
+                      disabled={submittingFb}
+                      onClick={() => setShowDismissForm((prev) => !prev)}
+                      className="inline-flex items-center gap-1 rounded border border-[#30363D] bg-[#0D1117] px-2 py-1 font-mono text-[11px] text-[#C9D1D9] hover:border-[#D29922]/60 hover:text-[#E3B341] disabled:opacity-50"
+                    >
+                      <ThumbsDown className="h-3 w-3" />
+                      Dismiss false positive
+                    </button>
+                  </div>
+                </div>
+
+                {showDismissForm && (
+                  <div className="flex flex-col gap-2 rounded border border-[#30363D] bg-[#0D1117] p-2.5 sm:flex-row">
+                    <input
+                      type="text"
+                      value={dismissReason}
+                      onChange={(e) => setDismissReason(e.target.value)}
+                      placeholder="Why is this a false positive? (embedded in MongoDB memory)"
+                      className="flex-1 rounded border border-[#30363D] bg-[#161B22] px-2.5 py-1 text-xs text-[#E6EDF3] placeholder-[#6E7681] focus:border-[#8B949E] focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      disabled={submittingFb}
+                      onClick={() => void handleFeedback("dismissed", dismissReason)}
+                      className="rounded border border-[#D29922]/60 bg-[#D29922]/15 px-3 py-1 font-mono text-[11px] font-medium text-[#E3B341] hover:bg-[#D29922]/25 disabled:opacity-50"
+                    >
+                      {submittingFb ? "Saving..." : "Save to Memory"}
+                    </button>
+                  </div>
+                )}
+
+                {feedbackErr && (
+                  <div className="font-mono text-[11px] text-[#F85149]">
+                    {feedbackErr}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
       </div>
     </article>
   );

@@ -4,6 +4,7 @@ import type { EvaluatedFinding, ParsedFileDiff, Severity } from "../types/review
 import { UnifiedDiffViewer } from "./UnifiedDiffViewer";
 
 interface VerifiedReviewTabProps {
+  reviewId: string | null;
   files: ParsedFileDiff[];
   verifiedFindings: EvaluatedFinding[];
   rejectedCount: number;
@@ -29,6 +30,7 @@ const SEVERITY_DOT: Record<Severity, string> = {
 };
 
 export function VerifiedReviewTab({
+  reviewId,
   files,
   verifiedFindings,
   rejectedCount,
@@ -56,7 +58,6 @@ export function VerifiedReviewTab({
 
   return (
     <div className="space-y-4">
-      {/* Summary & Severity Filter Bar */}
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-[#30363D] bg-[#161B22] px-4 py-2.5">
         <div className="flex flex-wrap items-center gap-1.5">
           <Filter className="mr-1 h-3.5 w-3.5 text-[#8B949E]" />
@@ -81,12 +82,9 @@ export function VerifiedReviewTab({
           })}
         </div>
 
-        {summary && (
-          <p className="text-xs text-[#8B949E]">{summary}</p>
-        )}
+        {summary && <p className="text-xs text-[#8B949E]">{summary}</p>}
       </div>
 
-      {/* Clean approval banner when finished with 0 verified bugs */}
       {!isStreaming && summary !== null && verifiedFindings.length === 0 && (
         <div className="flex items-start gap-3 rounded-md border border-[#2EA043]/50 bg-[#238636]/12 px-4 py-3">
           <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-[#3FB950]" />
@@ -97,13 +95,12 @@ export function VerifiedReviewTab({
             <p className="mt-0.5 text-[#C9D1D9]">
               {rejectedCount > 0
                 ? `Adversarial Critic dismissed ${rejectedCount} false-positive candidate(s). Inspect the Critic Rejections tab for full transparency.`
-                : "All three parallel specialist agents confirmed the diff is clean."}
+                : "Static AST checks and all three parallel specialist agents confirmed the diff is clean."}
             </p>
           </div>
         </div>
       )}
 
-      {/* Quick Jump-to-Thread Strip */}
       {filteredFindings.length > 0 && (
         <div className="rounded-md border border-[#30363D] bg-[#161B22] p-3">
           <div className="mb-2 font-mono text-[11px] uppercase tracking-wider text-[#8B949E]">
@@ -132,8 +129,11 @@ export function VerifiedReviewTab({
         </div>
       )}
 
-      {/* Real Unified Diff Viewer with Inline Review Threads */}
-      <UnifiedDiffViewer files={files} findings={filteredFindings} />
+      <UnifiedDiffViewer
+        files={files}
+        findings={filteredFindings}
+        reviewId={reviewId}
+      />
     </div>
   );
 }

@@ -1,11 +1,17 @@
 import type {
   DiffParsedEvent,
+  FeedbackRequestPayload,
+  FeedbackResponse,
   HealthStatus,
   NodeCompletedEvent,
   NodeErrorEvent,
   NodeStartedEvent,
+  PublishGitHubRequestPayload,
+  PublishGitHubResponse,
+  RealPRItem,
   ReviewReport,
   ReviewRequestPayload,
+  ReviewSummaryItem,
   SamplePR,
   StreamDoneEvent,
   StreamErrorEvent,
@@ -25,6 +31,18 @@ export interface ReviewStreamCallbacks {
   onDone: (data: StreamDoneEvent) => void;
 }
 
+async function parseErrorDetail(response: Response, fallback: string): Promise<string> {
+  try {
+    const body = (await response.json()) as { detail?: string };
+    if (body.detail) {
+      return body.detail;
+    }
+  } catch {
+    // non-JSON error
+  }
+  return fallback;
+}
+
 export async function fetchHealth(): Promise<HealthStatus> {
   const response = await fetch(`${API_BASE_URL}/health`);
   if (!response.ok) {
@@ -39,6 +57,67 @@ export async function fetchSamples(): Promise<SamplePR[]> {
     throw new Error(`Failed to fetch sample PRs (${response.status})`);
   }
   return (await response.json()) as SamplePR[];
+}
+
+export async function fetchRealPRs(repo: string, limit = 6): Promise<RealPRItem[]> {
+  const params = new URLSearchParams({ repo, limit: String(limit) });
+  const response = await fetch(`${API_BASE_URL}/real-prs?${params.toString()}`);
+  if (!response.ok) {
+    throw new Error(await parseErrorDetail(response, `Failed to load PRs for ${repo}`));
+  }
+  return (await response.json()) as RealPRItem[];
+}
+
+export async function fetchReviews(limit = 20): Promise<ReviewSummaryItem[]> {
+  const response = await fetch(`${API_BASE_URL}/reviews?limit=${limit}`);
+  if (!response.ok) {
+    throw new Error(`Failed to load review history (${response.status})`);
+  }
+  return (await response.json()) as ReviewSummaryItem[];
+}
+
+export async function fetchReviewById(reviewId: string): Promise<ReviewReport> {
+  const response = await fetch(`${API_BASE_URL}/reviews/${encodeURIComponent(reviewId)}`);
+  if (!response.ok) {
+    throw new Error(await parseErrorDetail(response, `Review ${reviewId} not found`));
+  }
+  return (await response.json()) as ReviewReport;
+}
+
+export async function submitFeedback(
+  reviewId: string,
+  payload: FeedbackRequestPayload
+): Promise<FeedbackResponse> {
+  const response = await fetch(
+    `${API_BASE_URL}/reviews/${encodeURIComponent(reviewId)}/feedback`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }
+  );
+  if (!response.ok) {
+    throw new Error(await parseErrorDetail(response, "Failed to submit feedback"));
+  }
+  return (await response.json()) as FeedbackResponse;
+}
+
+export async function publishReviewToGitHub(
+  reviewId: string,
+  payload: PublishGitHubRequestPayload
+): Promise<PublishGitHubResponse> {
+  const response = await fetch(
+    `${API_BASE_URL}/reviews/${encodeURIComponent(reviewId)}/publish-github`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }
+  );
+  if (!response.ok) {
+    throw new Error(await parseErrorDetail(response, "Failed to prepare GitHub review"));
+  }
+  return (await response.json()) as PublishGitHubResponse;
 }
 
 function dispatchSseFrame(frame: string, callbacks: ReviewStreamCallbacks): void {
@@ -59,10 +138,9 @@ function dispatchSseFrame(frame: string, callbacks: ReviewStreamCallbacks): void
     return;
   }
 
-  const rawJson = dataLines.join("\n");
   let parsed: unknown;
   try {
-    parsed = JSON.parse(rawJson);
+    parsed = JSON.parse(dataLines.join("\n"));
   } catch {
     return;
   }
@@ -110,16 +188,9 @@ export async function streamReview(
   });
 
   if (!response.ok) {
-    let detail = `Review request failed (HTTP ${response.status})`;
-    try {
-      const errBody = (await response.json()) as { detail?: string };
-      if (errBody.detail) {
-        detail = errBody.detail;
-      }
-    } catch {
-      // ignore non-JSON body
-    }
-    throw new Error(detail);
+    throw new Error(
+      await parseErrorDetail(response, `Review request failed (HTTP ${response.status})`)
+    );
   }
 
   if (!response.body) {

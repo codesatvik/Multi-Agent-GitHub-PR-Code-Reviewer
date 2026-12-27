@@ -1,4 +1,4 @@
-"""GitHub PR diff fetcher and unified diff parser with line-number accuracy and token budgeting."""
+"""GitHub PR diff fetcher and unified diff parser with risk-ranked hunk prioritization and line accuracy."""
 
 from __future__ import annotations
 
@@ -107,6 +107,42 @@ LANGUAGE_BY_EXT = {
     ".md": "markdown",
 }
 
+HIGH_RISK_PATH_TOKENS = (
+    "auth",
+    "security",
+    "login",
+    "token",
+    "jwt",
+    "session",
+    "payment",
+    "checkout",
+    "billing",
+    "webhook",
+    "sql",
+    "query",
+    "db",
+    "middleware",
+    "routes",
+    "api",
+    "controller",
+    "handler",
+)
+
+LOW_PRIORITY_PATH_TOKENS = (
+    "test",
+    "__tests__",
+    ".spec.",
+    ".test.",
+    "docs/",
+    "readme",
+    "changelog",
+    ".md",
+    ".css",
+    ".scss",
+    "fixtures/",
+    "mocks/",
+)
+
 
 def normalize_diff_path(path: str) -> str:
     """Normalize git diff paths by removing leading a/, b/, or ./ prefixes."""
@@ -120,6 +156,18 @@ def normalize_diff_path(path: str) -> str:
 def infer_language(path: str) -> str:
     ext = PurePosixPath(path.lower()).suffix
     return LANGUAGE_BY_EXT.get(ext, "text")
+
+
+def compute_file_priority(path: str) -> int:
+    """Rank source files by security/bug risk so token budgets trim tests/docs before core routes."""
+    lower = normalize_diff_path(path).lower()
+    if any(tok in lower for tok in LOW_PRIORITY_PATH_TOKENS):
+        return 0
+    if any(tok in lower for tok in HIGH_RISK_PATH_TOKENS):
+        return 3
+    if lower.startswith(("src/", "app/", "server/", "backend/", "services/", "lib/", "core/")):
+        return 2
+    return 1
 
 
 def should_skip_file(path: str) -> bool:
@@ -155,7 +203,7 @@ async def fetch_github_pr_diff(pr_url: str, github_token: str = "") -> tuple[str
     owner, repo, number = parse_github_pr_url(pr_url)
     default_title = f"{owner}/{repo} #{number}"
 
-    headers = {"User-Agent": "SentinelPR-CodeReviewer/1.0"}
+    headers = {"User-Agent": "SentinelPR-CodeReviewer/2.0"}
     async with httpx.AsyncClient(follow_redirects=True, timeout=20.0) as client:
         if github_token.strip():
             api_url = f"https://api.github.com/repos/{owner}/{repo}/pulls/{number}"
@@ -185,7 +233,7 @@ async def fetch_github_pr_diff(pr_url: str, github_token: str = "") -> tuple[str
             )
         if resp.status_code in (403, 429):
             raise DiffParseError(
-                f"GitHub rate limited or blocked the request ({resp.status_code}). Configure GITHUB_TOKEN in backend/.env."
+                f"GitHub rate limited or blocked the request ({resp.status_code}). Configure GITHUB_TOKEN."
             )
         if resp.status_code >= 400:
             raise DiffParseError(f"GitHub returned HTTP {resp.status_code} when fetching {diff_url}.")
@@ -242,19 +290,15 @@ def parse_unified_diff(
     max_chars: int = 48000,
 ) -> tuple[list[ParsedFileDiff], list[str], bool]:
     """
-    Parse a unified diff string into structured ParsedFileDiff objects.
-
-    Returns:
-        (parsed_files, skipped_files, truncated)
+    Parse a unified diff string into structured ParsedFileDiff objects, prioritizing
+    high-risk code files before applying the token character budget.
     """
     if not raw_diff or not raw_diff.strip():
         raise DiffParseError("Unified diff input is empty.")
 
     sections = _split_diff_sections(raw_diff)
-    parsed_files: list[ParsedFileDiff] = []
+    candidates: list[ParsedFileDiff] = []
     skipped_files: list[str] = []
-    truncated = False
-    used_chars = 0
 
     for section in sections:
         old_path: str | None = None
@@ -361,39 +405,7 @@ def parse_unified_diff(
             continue
 
         annotated = _render_annotated_file_diff(target_path, hunks)
-        if used_chars + len(annotated) > max_chars:
-            # Try fitting a subset of hunks if we still have budget remaining
-            remaining = max_chars - used_chars
-            if remaining > 400:
-                kept_hunks: list[DiffHunk] = []
-                for h in hunks:
-                    candidate_text = _render_annotated_file_diff(target_path, kept_hunks + [h])
-                    if len(candidate_text) <= remaining:
-                        kept_hunks.append(h)
-                    else:
-                        break
-                if kept_hunks:
-                    kept_annotated = _render_annotated_file_diff(target_path, kept_hunks)
-                    parsed_files.append(
-                        ParsedFileDiff(
-                            path=target_path,
-                            old_path=old_path,
-                            language=infer_language(target_path),
-                            additions=sum(
-                                1 for h in kept_hunks for dl in h.lines if dl.line_type == "add"
-                            ),
-                            deletions=sum(
-                                1 for h in kept_hunks for dl in h.lines if dl.line_type == "remove"
-                            ),
-                            hunks=kept_hunks,
-                            annotated_diff=kept_annotated,
-                        )
-                    )
-                    used_chars += len(kept_annotated)
-            truncated = True
-            break
-
-        parsed_files.append(
+        candidates.append(
             ParsedFileDiff(
                 path=target_path,
                 old_path=old_path,
@@ -402,8 +414,57 @@ def parse_unified_diff(
                 deletions=deletions,
                 hunks=hunks,
                 annotated_diff=annotated,
+                priority=compute_file_priority(target_path),
             )
         )
+
+    # Prioritize high-risk files when total size exceeds max_chars
+    total_chars = sum(len(f.annotated_diff) for f in candidates)
+    ordered = (
+        sorted(candidates, key=lambda f: -f.priority)
+        if total_chars > max_chars
+        else candidates
+    )
+
+    parsed_files: list[ParsedFileDiff] = []
+    truncated = False
+    used_chars = 0
+
+    for item in ordered:
+        annotated = item.annotated_diff
+        if used_chars + len(annotated) > max_chars:
+            remaining = max_chars - used_chars
+            if remaining > 400:
+                kept_hunks: list[DiffHunk] = []
+                for h in item.hunks:
+                    candidate_text = _render_annotated_file_diff(item.path, kept_hunks + [h])
+                    if len(candidate_text) <= remaining:
+                        kept_hunks.append(h)
+                    else:
+                        break
+                if kept_hunks:
+                    kept_annotated = _render_annotated_file_diff(item.path, kept_hunks)
+                    parsed_files.append(
+                        ParsedFileDiff(
+                            path=item.path,
+                            old_path=item.old_path,
+                            language=item.language,
+                            additions=sum(
+                                1 for h in kept_hunks for dl in h.lines if dl.line_type == "add"
+                            ),
+                            deletions=sum(
+                                1 for h in kept_hunks for dl in h.lines if dl.line_type == "remove"
+                            ),
+                            hunks=kept_hunks,
+                            annotated_diff=kept_annotated,
+                            priority=item.priority,
+                        )
+                    )
+                    used_chars += len(kept_annotated)
+            truncated = True
+            continue
+
+        parsed_files.append(item)
         used_chars += len(annotated)
 
     return parsed_files, skipped_files, truncated

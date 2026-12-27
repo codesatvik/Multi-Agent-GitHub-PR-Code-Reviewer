@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 from typing import Literal
 
@@ -26,6 +25,8 @@ class Settings(BaseSettings):
     )
 
     llm_provider: Literal["gemini", "groq"] = "gemini"
+    review_mode: Literal["cross_model", "same_model"] = "cross_model"
+
     gemini_model: str = "gemini-helium"
     gemini_fallback_model: str = "gemini-3.8-flash"
     gemini_resilience_models: str = "gemini-3.1-flash-lite,gemini-3.6-flash"
@@ -34,7 +35,21 @@ class Settings(BaseSettings):
 
     groq_api_key: str = ""
     groq_model: str = "llama-3.3-70b-versatile"
-    groq_resilience_models: str = "openai/gpt-oss-120b,qwen/qwen3.8-27b"
+    groq_resilience_models: str = "openai/gpt-oss-120b,openai/gpt-oss-20b,qwen/qwen3.8-27b"
+
+    # MongoDB Atlas AI (Voyage code embeddings) — accepts standard & user aliases
+    voyage_api_key: str = ""
+    mongoai_api_key: str = ""
+    mongodbai: str = ""
+    mongoapi: str = ""
+    mongodb_ai_endpoint: str = ""
+    endpoint: str = "ai.mongodb.com"
+    voyage_model: str = "voyage-code-3"
+
+    # MongoDB Atlas cluster URI — accepts MONGODB_URI or MONGODBCONNECTION
+    mongodb_uri: str = ""
+    mongodbconnection: str = ""
+    mongodb_db_name: str = "sentinel_pr"
 
     github_token: str = ""
 
@@ -54,14 +69,50 @@ class Settings(BaseSettings):
         return normalized or "gemini-helium"
 
     @model_validator(mode="after")
-    def resolve_gemini_key_alias(self) -> "Settings":
+    def resolve_aliases(self) -> "Settings":
         if not self.gemini_api_key.strip() and self.google_api_key.strip():
             self.gemini_api_key = self.google_api_key.strip()
+
+        if not self.voyage_api_key.strip():
+            for alias in (self.mongodbai, self.mongoai_api_key, self.mongoapi):
+                if alias.strip():
+                    self.voyage_api_key = alias.strip()
+                    break
+
+        if not self.mongodb_ai_endpoint.strip() and self.endpoint.strip():
+            self.mongodb_ai_endpoint = self.endpoint.strip()
+
+        if not self.mongodb_uri.strip() and self.mongodbconnection.strip():
+            self.mongodb_uri = self.mongodbconnection.strip()
+
         return self
+
+    @property
+    def normalized_mongo_ai_url(self) -> str:
+        raw = (self.mongodb_ai_endpoint or "ai.mongodb.com").strip().rstrip("/")
+        if not raw.startswith(("http://", "https://")):
+            raw = f"https://{raw}"
+        if raw.endswith("/v1/embeddings"):
+            return raw
+        if raw.endswith("/v1"):
+            return f"{raw}/embeddings"
+        return f"{raw}/v1/embeddings"
 
     @property
     def cors_origin_list(self) -> list[str]:
         return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
+
+    @property
+    def has_mongo_ai_key(self) -> bool:
+        return bool(self.voyage_api_key.strip())
+
+    @property
+    def has_mongodb_uri(self) -> bool:
+        return bool(self.mongodb_uri.strip())
+
+    @property
+    def has_github_token(self) -> bool:
+        return bool(self.github_token.strip())
 
     def has_any_llm_key(self) -> bool:
         return bool(self.gemini_api_key.strip() or self.groq_api_key.strip())

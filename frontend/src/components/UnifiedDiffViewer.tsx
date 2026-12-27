@@ -6,6 +6,7 @@ import { InlineCommentThread } from "./InlineCommentThread";
 interface UnifiedDiffViewerProps {
   files: ParsedFileDiff[];
   findings: EvaluatedFinding[];
+  reviewId: string | null;
 }
 
 function normalizePath(path: string): string {
@@ -28,13 +29,14 @@ const LINE_BORDER_BY_SEVERITY: Record<Severity, string> = {
 function FileDiffCard({
   file,
   fileFindings,
+  reviewId,
 }: {
   file: ParsedFileDiff;
   fileFindings: EvaluatedFinding[];
+  reviewId: string | null;
 }) {
   const [collapsed, setCollapsed] = useState<boolean>(false);
 
-  // Collect all new-file line numbers rendered in this file's hunks
   const renderedNewLines: number[] = [];
   for (const hunk of file.hunks) {
     for (const dline of hunk.lines) {
@@ -44,7 +46,6 @@ function FileDiffCard({
     }
   }
 
-  // Anchor each finding to its exact line_end (or closest rendered line in the file)
   const anchoredByLine = new Map<number, EvaluatedFinding[]>();
   const unanchored: EvaluatedFinding[] = [];
 
@@ -59,7 +60,6 @@ function FileDiffCard({
     } else if (renderedNewLines.includes(finding.line_start)) {
       anchorLine = finding.line_start;
     } else {
-      // Pick closest line in hunk
       let bestLine = renderedNewLines[0];
       let bestDist = Math.abs(bestLine - finding.line_end);
       for (const ln of renderedNewLines) {
@@ -89,7 +89,6 @@ function FileDiffCard({
 
   return (
     <div className="overflow-hidden rounded-md border border-[#30363D] bg-[#0D1117]">
-      {/* File path header */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#30363D] bg-[#161B22] px-3.5 py-2">
         <button
           type="button"
@@ -127,7 +126,6 @@ function FileDiffCard({
             <tbody>
               {file.hunks.map((hunk, hunkIdx) => (
                 <Fragment key={`${file.path}-hunk-${hunkIdx}`}>
-                  {/* Hunk header row */}
                   <tr className="border-y border-[#21262D] bg-[#161B22]/70 text-[#8B949E]">
                     <td className="w-11 select-none border-r border-[#21262D] px-2 py-1 text-right text-[11px]">
                       ···
@@ -200,12 +198,15 @@ function FileDiffCard({
                           </td>
                         </tr>
 
-                        {/* Anchored inline review comment thread(s) directly under the flagged line */}
                         {anchored && anchored.length > 0 && (
                           <tr className="bg-[#0D1117]">
                             <td colSpan={4} className="border-y border-[#30363D] px-4 py-1">
                               {anchored.map((finding) => (
-                                <InlineCommentThread key={finding.id} finding={finding} />
+                                <InlineCommentThread
+                                  key={finding.id}
+                                  finding={finding}
+                                  reviewId={reviewId}
+                                />
                               ))}
                             </td>
                           </tr>
@@ -221,7 +222,11 @@ function FileDiffCard({
           {unanchored.length > 0 && (
             <div className="border-t border-[#30363D] px-4 py-2">
               {unanchored.map((finding) => (
-                <InlineCommentThread key={finding.id} finding={finding} />
+                <InlineCommentThread
+                  key={finding.id}
+                  finding={finding}
+                  reviewId={reviewId}
+                />
               ))}
             </div>
           )}
@@ -231,7 +236,11 @@ function FileDiffCard({
   );
 }
 
-export function UnifiedDiffViewer({ files, findings }: UnifiedDiffViewerProps) {
+export function UnifiedDiffViewer({
+  files,
+  findings,
+  reviewId,
+}: UnifiedDiffViewerProps) {
   if (files.length === 0) {
     return (
       <div className="rounded-md border border-[#30363D] bg-[#161B22] p-6 text-center text-xs text-[#8B949E]">
@@ -244,7 +253,14 @@ export function UnifiedDiffViewer({ files, findings }: UnifiedDiffViewerProps) {
     <div className="space-y-4">
       {files.map((file) => {
         const matched = findings.filter((f) => fileMatchesFinding(file.path, f.file));
-        return <FileDiffCard key={file.path} file={file} fileFindings={matched} />;
+        return (
+          <FileDiffCard
+            key={file.path}
+            file={file}
+            fileFindings={matched}
+            reviewId={reviewId}
+          />
+        );
       })}
     </div>
   );
